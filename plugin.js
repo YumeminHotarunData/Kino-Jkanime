@@ -1,9 +1,11 @@
 /// <reference path="./kino.d.ts" />
 /**
- * JKAnime plugin for Kino — 1.5.7
+ * JKAnime plugin for Kino — 1.5.9
  * jkanime.bz — Home: episodios recientes, emision, recientes, latino 16:9
- * v1.5.7: kino-resolver (apiVersion 20); resolve más rápido (primer stream y listo,
- *   máx 3 hosts en carrera, timeouts cortos); extractores locales como fallback.
+ * v1.5.9: Desu/Nozomi/Tengu HLS nativo (headers + sin caché de tokens firmados);
+ *   kino-resolver solo StreamWish / VOE / Mp4Upload; prioridad Desu/Nozomi primero.
+ * v1.5.8: caché de streams en kino.storage + expiresInSeconds
+ * v1.5.7: kino-resolver (apiVersion 20); carrera máx 3 hosts
  */
 
 const BASE = "https://jkanime.bz";
@@ -22,6 +24,169 @@ function hdr(extra) {
   }
   return h;
 }
+
+// -------------------- stream cache (kino.storage) --------------------
+// Evita re-resolver el mismo capítulo al reabrir / cambiar de app.
+// Presupuesto storage ~256 KB: guardamos solo url + headers + alts ligeros.
+var STREAM_CACHE_PREFIX = "sv:";
+var STREAM_CACHE_DEFAULT_TTL_S = 480; // 8 min
+var STREAM_CACHE_MAX_KEYS = 24;
+
+function streamCacheEnabled() {
+  try {
+    if (kino.config && kino.config.get) {
+      var v = kino.config.get("streamCache");
+      if (v === false || v === "off" || v === "0") return false;
+    }
+  } catch (e) {}
+  return true;
+}
+
+function streamCacheTtlSec() {
+  try {
+    if (kino.config && kino.config.get) {
+      var v = parseInt(kino.config.get("streamCacheTtl"), 10);
+      if (v === 0) return 0; // 0 = desactivado vía TTL
+      if (v >= 60 && v <= 3600) return v;
+    }
+  } catch (e) {}
+  return STREAM_CACHE_DEFAULT_TTL_S;
+}
+
+function streamCacheKey(slugEp, forceIndex) {
+  var idx = forceIndex >= 0 ? String(forceIndex) : "auto";
+  return STREAM_CACHE_PREFIX + idx + ":" + String(slugEp || "").slice(0, 140);
+}
+
+/** TTL efectivo a partir de la URL firmada (expires=) o default. */
+function expiresInSecondsFromUrl(url, fallbackSec) {
+  var u = String(url || "");
+  // firmas playmudos / jkplayer: ?st=...&e=EPOCH
+  var m = u.match(/[?&]e=(\d{9,13})(?:&|$)/i) || u.match(/[?&]expires=(\d+)/i);
+  if (m) {
+    var exp = Number(m[1]);
+    if (exp > 1e12) exp = Math.floor(exp / 1000);
+    var left = exp - Math.floor(Date.now() / 1000);
+    if (isFinite(left) && left > 0) {
+      // margen de 60s para no entregar token casi muerto
+      return Math.max(30, Math.min(86400, left - 60));
+    }
+  }
+  // tokens de dood / get_video suelen vivir pocos minutos
+  if (/token=|pass_md5|get_video/i.test(u)) {
+    return Math.min(fallbackSec || STREAM_CACHE_DEFAULT_TTL_S, 300);
+  }
+  return fallbackSec || STREAM_CACHE_DEFAULT_TTL_S;
+}
+
+/** HLS firmado de Desu/Nozomi/Tengu: no cachear (tokens st/e caducan y rompen la reproducción). */
+function isSignedJkHls(url) {
+  var u = String(url || "");
+  return /playmudos\.com|ducvomes\.com|jkplayer/i.test(u) && /[?&](st|e)=/i.test(u);
+}
+
+function readStreamCache(key) {
+  try {
+    if (!kino.storage || typeof kino.storage.get !== "function") return null;
+    var raw = kino.storage.get(key);
+    if (!raw) return null;
+    var obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!obj || !obj.url || !obj.ts) return null;
+    var ageS = (Date.now() - obj.ts) / 1000;
+    var ttl = obj.ttlS || STREAM_CACHE_DEFAULT_TTL_S;
+    if (ageS >= ttl) return null;
+    return obj;
+  } catch (e) {
+    return null;
+  }
+}
+
+function pruneStreamCache() {
+  try {
+    if (!kino.storage || typeof kino.storage.keys !== "function") return;
+    var keys = kino.storage.keys().filter(function (k) {
+      return String(k).indexOf(STREAM_CACHE_PREFIX) === 0;
+    });
+    if (keys.length <= STREAM_CACHE_MAX_KEYS) return;
+    // borrar las más antiguas (prefijo ordena por índice; usamos ts si se puede)
+    var scored = [];
+    for (var i = 0; i < keys.length; i++) {
+      var ts = 0;
+      try {
+        var o = JSON.parse(kino.storage.get(keys[i]) || "{}");
+        ts = o.ts || 0;
+      } catch (e2) {}
+      scored.push({ k: keys[i], ts: ts });
+    }
+    scored.sort(function (a, b) {
+      return a.ts - b.ts;
+    });
+    var drop = scored.length - STREAM_CACHE_MAX_KEYS;
+    for (var j = 0; j < drop; j++) {
+      try {
+        kino.storage.remove(scored[j].k);
+      } catch (e3) {}
+    }
+  } catch (e) {}
+}
+
+function writeStreamCache(key, stream, ttlS) {
+  try {
+    if (!kino.storage || typeof kino.storage.set !== "function") return;
+    if (!stream || !stream.url) return;
+    // Nunca cachear HLS firmado de Desu/Nozomi/Tengu: la URL muere y el player se atasca
+    if (isSignedJkHls(stream.url)) return;
+    ttlS = ttlS || STREAM_CACHE_DEFAULT_TTL_S;
+    var payload = {
+      ts: Date.now(),
+      ttlS: ttlS,
+      url: stream.url,
+      mime: stream.mime || "video/mp4",
+      label: stream.label || "Servidor",
+      headers: stream.headers || {},
+    };
+    // alternatives solo como refs (baratas)
+    if (stream.alternatives && stream.alternatives.length) {
+      payload.alternatives = stream.alternatives.slice(0, 8).map(function (a) {
+        return { label: a.label, ref: a.ref };
+      });
+    }
+    var json = JSON.stringify(payload);
+    // no guardar si supera ~12 KB por entrada
+    if (json.length > 12000) {
+      delete payload.alternatives;
+      json = JSON.stringify(payload);
+    }
+    kino.storage.set(key, json, { ttlMs: ttlS * 1000 });
+    pruneStreamCache();
+  } catch (e) {}
+}
+
+function streamFromCache(obj) {
+  if (!obj || !obj.url) return null;
+  var left = Math.max(
+    30,
+    Math.floor((obj.ttlS || STREAM_CACHE_DEFAULT_TTL_S) - (Date.now() - obj.ts) / 1000)
+  );
+  var st = {
+    url: obj.url,
+    mime: obj.mime || "video/mp4",
+    label: (obj.label || "Servidor") + " · caché",
+    headers: obj.headers || { "User-Agent": UA, Referer: BASE + "/" },
+    expiresInSeconds: left,
+  };
+  if (obj.alternatives && obj.alternatives.length) st.alternatives = obj.alternatives;
+  return st;
+}
+
+function attachExpiry(stream) {
+  if (!stream || !stream.url) return stream;
+  if (!stream.expiresInSeconds) {
+    stream.expiresInSeconds = expiresInSecondsFromUrl(stream.url, streamCacheTtlSec());
+  }
+  return stream;
+}
+
 
 /**
  * Fetch HTML. opts: { retries, timeoutMs, soft }
@@ -354,15 +519,24 @@ function dedupe(items) {
 function parseServers(html) {
   var servers = [];
 
-  // 1) Desu / Nozomi vía jkplayer/um y umv (prioridad máxima)
+  // 1) Desu / Nozomi / Tengu (jkplayer nativo) — responden bien; HLS con token fresco
   var ums = html.match(/https?:\/\/[^"'\s]*jkplayer\/um\?[^"'\s]+/gi) || [];
   var umvs = html.match(/https?:\/\/[^"'\s]*jkplayer\/umv\?[^"'\s]+/gi) || [];
+  var tengus = html.match(/https?:\/\/[^"'\s]*jkplayer\/tengu\?[^"'\s]+/gi) || [];
   for (var i = 0; i < ums.length; i++) {
-    // Desu funciona pero el CDN suele ser lento
-    servers.push({ name: "desu", url: ums[i].replace(/&amp;/g, "&"), label: "Desu", priority: 8 });
+    servers.push({ name: "desu", url: ums[i].replace(/&amp;/g, "&"), label: "Desu", priority: 2 });
   }
   for (var j = 0; j < umvs.length; j++) {
-    servers.push({ name: "nozomi", url: umvs[j].replace(/&amp;/g, "&"), label: "Nozomi", priority: 7 });
+    // Misma CDN que Desu a veces; prioridad alta porque el player es más simple
+    servers.push({ name: "nozomi", url: umvs[j].replace(/&amp;/g, "&"), label: "Nozomi", priority: 1 });
+  }
+  for (var ti = 0; ti < tengus.length; ti++) {
+    servers.push({
+      name: "tengu",
+      url: tengus[ti].replace(/&amp;/g, "&"),
+      label: "Tengu",
+      priority: 3,
+    });
   }
 
   // Fenix (jkplayer/jk) — episodios antiguos
@@ -372,7 +546,7 @@ function parseServers(html) {
       name: "fenix",
       url: jks[fi].replace(/&amp;/g, "&"),
       label: "Fenix",
-      priority: 9,
+      priority: 4,
     });
   }
 
@@ -391,14 +565,15 @@ function parseServers(html) {
         if (/mega|mediafire/.test(name)) continue;
         var priority = 50;
         // Prioridad: hosts con extractor fiable y CDN más ágil
-        if (/mp4upload/.test(name)) priority = 1;
-        else if (/vidhide/.test(name)) priority = 2;
-        else if (/mixdrop|mxdrop/.test(name)) priority = 3;
-        else if (/streamtape/.test(name)) priority = 4;
-        else if (/streamwish|sfastwish|hgcloud/.test(name)) priority = 12;
-        else if (/voe/.test(name)) priority = 15;
-        else if (/filemoon|bysekoze/.test(name)) priority = 18;
-        else if (/dood/.test(name)) priority = 10;
+        // Tras Desu/Nozomi: hosts estables vía kino-resolver
+        if (/mp4upload/.test(name)) priority = 10;
+        else if (/streamwish|sfastwish|hgcloud/.test(name)) priority = 11;
+        else if (/voe/.test(name)) priority = 12;
+        else if (/mixdrop|mxdrop/.test(name)) priority = 20;
+        else if (/streamtape/.test(name)) priority = 22;
+        else if (/vidhide/.test(name)) priority = 24;
+        else if (/filemoon|bysekoze/.test(name)) priority = 26;
+        else if (/dood/.test(name)) priority = 28;
         // Dominios doodstream caídos → espejo
         if (/dood|dsvplay/.test(name) || /dsvplay\.com|d-s\.io|dood\./i.test(url)) {
           url = url
@@ -443,6 +618,7 @@ function labelOf(name) {
   if (/dood/.test(name)) return "Doodstream";
   if (/desu/.test(name)) return "Desu";
   if (/nozomi/.test(name)) return "Nozomi";
+  if (/tengu/.test(name)) return "Tengu";
   if (/fenix/.test(name)) return "Fenix";
   return name ? name.charAt(0).toUpperCase() + name.slice(1) : "Servidor";
 }
@@ -722,48 +898,153 @@ async function resolveViaResolver(embedUrl, referer, labelHint) {
   return null;
 }
 
+/**
+ * Desu / Nozomi / Tengu / Fenix: página jkplayer → m3u8 firmado en playmudos.
+ * Siempre token fresco (no caché). Headers pensados para HLS fluido en el player.
+ */
+async function resolveJkHls(server, pageReferer) {
+  var url = server.url;
+  var name = String(server.name || "").toLowerCase();
+
+  // Tengu a veces trae el m3u8 ya en el parámetro u= (base64 JSON)
+  if (/tengu/i.test(name + url) || /jkplayer\/tengu/i.test(url)) {
+    try {
+      var um = url.match(/[?&]u=([^&]+)/);
+      if (um) {
+        var raw = um[1].replace(/-/g, "+").replace(/_/g, "/");
+        while (raw.length % 4) raw += "=";
+        var decoded = b64(raw);
+        if (decoded) {
+          var obj = null;
+          try {
+            obj = JSON.parse(decoded);
+          } catch (e0) {}
+          var direct = (obj && obj.url) || "";
+          if (!direct) {
+            var dm = decoded.match(/(https?:\/\/[^"'\s]+\.m3u8[^"'\s]*)/i);
+            if (dm) direct = dm[1].replace(/\\\//g, "/");
+          }
+          if (direct && /\.m3u8/i.test(direct)) {
+            return {
+              url: cleanMediaUrl(direct),
+              mime: "application/x-mpegURL",
+              label: server.label || "Tengu",
+              headers: {
+                "User-Agent": UA,
+                Referer: BASE + "/",
+                Origin: BASE,
+              },
+              expiresInSeconds: expiresInSecondsFromUrl(direct, 600),
+            };
+          }
+        }
+      }
+    } catch (e1) {}
+  }
+
+  var body = await get(url, pageReferer || BASE + "/", {
+    retries: 1,
+    timeoutMs: 6000,
+    soft: true,
+  });
+  if (!body) return null;
+
+  // 1) url: '...m3u8...' / source src / atob
+  var media =
+    (body.match(/url:\s*['"](https?:[^'"]+\.m3u8[^'"]*)['"]/i) ||
+      body.match(/<source[^>]+src=['"](https?:[^'"]+\.m3u8[^'"]*)['"]/i) ||
+      [])[1] || null;
+  if (!media) {
+    var atobs = body.match(/atob\s*\(\s*['"]([A-Za-z0-9+/=\s]+)['"]\s*\)/g) || [];
+    for (var a = 0; a < atobs.length; a++) {
+      var m64 = atobs[a].match(/atob\s*\(\s*['"]([A-Za-z0-9+/=\s]+)['"]\s*\)/);
+      if (!m64) continue;
+      var decoded2 = b64(m64[1]);
+      var mu = decoded2 && decoded2.match(/(https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*)/i);
+      if (mu) {
+        media = mu[1];
+        break;
+      }
+    }
+  }
+  if (!media) media = findMediaInBody(body);
+  if (!media || typeof media !== "string") return null;
+  media = cleanMediaUrl(media);
+  if (!/\.m3u8|\.mp4/i.test(media)) return null;
+
+  // Referer del player (no el CDN de segmentos): mejora compatibilidad con algunos players
+  var refererHdr = BASE + "/";
+  try {
+    var host = media.split("/")[2] || "";
+    if (/playmudos\.com/i.test(host)) refererHdr = "https://" + host + "/";
+  } catch (e2) {}
+
+  return {
+    url: media,
+    mime: /\.m3u8/i.test(media) ? "application/x-mpegURL" : "video/mp4",
+    label: server.label || labelOf(name),
+    headers: {
+      "User-Agent": UA,
+      Referer: refererHdr,
+      Origin: BASE,
+    },
+    expiresInSeconds: expiresInSecondsFromUrl(media, 600),
+  };
+}
+
 async function resolveServer(server, pageReferer) {
   var url = server.url;
   var name = String(server.name || "").toLowerCase();
 
   // Ya es media directa
   if (/\.(m3u8|mp4)(\?|$)/i.test(url) || /\/get_video\?/i.test(url)) {
-    return {
+    var directStream = {
       url: url,
       mime: /\.m3u8/i.test(url) ? "application/x-mpegURL" : "video/mp4",
       label: server.label,
-      headers: { Referer: pageReferer || BASE + "/", "User-Agent": UA },
+      headers: {
+        Referer: /playmudos/i.test(url) ? url.replace(/\/[^/]*$/, "/") : pageReferer || BASE + "/",
+        Origin: BASE,
+        "User-Agent": UA,
+      },
     };
+    directStream.expiresInSeconds = expiresInSecondsFromUrl(url, 600);
+    return directStream;
   }
 
-  var isJk = /jkanime\.|jkplayer\//i.test(url);
+  var isJk =
+    /jkanime\.|jkplayer\//i.test(url) ||
+    /desu|nozomi|tengu|fenix/.test(name);
+
+  // Desu / Nozomi / Tengu / Fenix: extractor HLS dedicado (token fresco, sin resolver)
+  if (isJk) {
+    return await resolveJkHls(server, pageReferer);
+  }
+
   var isDood = /dood|dsvplay|d-s\.io/i.test(name + url);
 
-  // External hosters: kino-resolver first (VOE, Streamwish, Filemoon, Vidhide…)
-  // Skip jkplayer/Desu/Nozomi — those are site-native and local extractors are enough.
-  var needsResolver = !isJk && /voe|streamwish|sfastwish|hgcloud|filemoon|bysekoze|vidhide|wish/i.test(name + " " + url);
-  if (needsResolver || (!isJk && /voe|wish|filemoon|vidhide/i.test(name))) {
+  // kino-resolver SOLO para hosts estables pedidos: StreamWish, VOE, Mp4Upload
+  var useResolver =
+    /mp4upload/i.test(name + url) ||
+    /streamwish|sfastwish|hgcloud|strwish|swhoi/i.test(name + url) ||
+    /voe\.|\/voe/i.test(name + " " + url) ||
+    /^voe$/.test(name);
+  if (useResolver) {
     var viaRes = await resolveViaResolver(url, pageReferer || BASE + "/", server.label);
     if (viaRes && viaRes.url) {
       if (!viaRes.label) viaRes.label = server.label;
       return viaRes;
     }
+    // Mp4Upload: seguir con extractor local si el resolver falla
   }
 
-  // Local extractors (fast path for mp4upload / mixdrop / streamtape / dood / jkplayer)
+  // Extractores locales (mixdrop / streamtape / dood / fallback genérico)
   var body = await get(url, pageReferer, {
-    retries: isJk ? 1 : 0,
-    timeoutMs: isJk ? 5500 : 5500,
+    retries: 0,
+    timeoutMs: 5500,
     soft: true,
   });
-  if (!body) {
-    // last chance: resolver for any remaining external embed
-    if (!isJk) {
-      var via2 = await resolveViaResolver(url, pageReferer || BASE + "/", server.label);
-      if (via2 && via2.url) return via2;
-    }
-    return null;
-  }
+  if (!body) return null;
 
   var media = null;
   if (/mp4upload/.test(name) || /mp4upload\.com/i.test(url)) {
@@ -777,13 +1058,18 @@ async function resolveServer(server, pageReferer) {
   } else if (isDood) {
     var dood = extractDoodstream(body, url);
     if (dood && typeof dood === "object" && dood.pass) {
-      // Doodstream: GET pass_md5 → texto token, luego + random
       var tokenBody = await get(dood.pass, url, { retries: 0, timeoutMs: 4500, soft: true });
       if (tokenBody && tokenBody.indexOf("http") === 0) {
         media = tokenBody.trim().split("\n")[0].trim();
       } else if (tokenBody && tokenBody.length > 10 && tokenBody.indexOf("<") < 0) {
         var rnd = Math.random().toString(36).slice(2);
-        media = tokenBody.trim() + rnd + "?token=" + (dood.pass.split("/").pop() || "") + "&expiry=" + Date.now();
+        media =
+          tokenBody.trim() +
+          rnd +
+          "?token=" +
+          (dood.pass.split("/").pop() || "") +
+          "&expiry=" +
+          Date.now();
       }
     } else if (typeof dood === "string") {
       media = dood;
@@ -795,15 +1081,9 @@ async function resolveServer(server, pageReferer) {
     if (!media && /get_video|robotlink|streamtape/i.test(body)) media = extractStreamtape(body);
   }
 
-  if (!media || typeof media !== "string") {
-    if (!isJk) {
-      var via3 = await resolveViaResolver(url, pageReferer || BASE + "/", server.label);
-      if (via3 && via3.url) return via3;
-    }
-    return null;
-  }
+  if (!media || typeof media !== "string") return null;
 
-  var refererHdr = isJk ? BASE + "/" : url;
+  var refererHdr = url;
   if (/mp4upload/i.test(media)) refererHdr = "https://www.mp4upload.com/";
   if (/streamtape|tapecontent/i.test(media)) refererHdr = "https://streamtape.com/";
   if (/mixdrop|mxcontent/i.test(media)) refererHdr = url;
@@ -1306,6 +1586,18 @@ export async function resolve(ref) {
   }
 
   slugEp = slugEp.replace(/^\/+|\/+$/g, "");
+
+  // Caché de stream: reabrir el mismo capítulo sin volver a pegarle a los hosters
+  var cacheOn = streamCacheEnabled() && streamCacheTtlSec() > 0;
+  var ckey = streamCacheKey(slugEp, forceIndex);
+  if (cacheOn) {
+    var hit = readStreamCache(ckey);
+    if (hit) {
+      var cached = streamFromCache(hit);
+      if (cached && cached.url) return cached;
+    }
+  }
+
   var path = "/" + slugEp + "/";
   var pageUrl = BASE + path;
   var html = await get(path, null, { retries: 0, timeoutMs: 7000 });
@@ -1356,6 +1648,8 @@ export async function resolve(ref) {
         alts.push({ label: servers[a].label.slice(0, 48), ref: altRefOf(a) });
       }
       if (alts.length) stream.alternatives = alts;
+      attachExpiry(stream);
+      if (cacheOn) writeStreamCache(ckey, stream, stream.expiresInSeconds);
       return stream;
     }
     // fallback: probar otros extractables
@@ -1363,7 +1657,8 @@ export async function resolve(ref) {
 
   // Carrera rápida: máx 3 hosts extractables; el primero que responda gana.
   // No esperamos a que fallen todos (Promise.all era lento con servidores colgados).
-  var extractable = /mp4upload|vidhide|mixdrop|mxdrop|streamtape|desu|nozomi|fenix|dood|streamwish|sfastwish|voe|filemoon/;
+  // Preferir Desu/Nozomi/Tengu primero (prioridad ya ordenada); luego hosts estables
+  var extractable = /desu|nozomi|tengu|fenix|mp4upload|streamwish|sfastwish|voe|mixdrop|mxdrop|streamtape|dood/;
   var batch = [];
   var batchIdx = [];
   for (var bi = 0; bi < servers.length && batch.length < 3; bi++) {
@@ -1386,7 +1681,8 @@ export async function resolve(ref) {
       (/\.(m3u8|mp4)(\?|$)/i.test(st.url) ||
         /\/get_video\?/i.test(st.url) ||
         /token=/i.test(st.url) ||
-        /\/hls/i.test(st.url))
+        /\/hls/i.test(st.url) ||
+        /playmudos\.com/i.test(st.url))
     );
   }
 
@@ -1463,5 +1759,7 @@ export async function resolve(ref) {
   }
 
   if (alternatives.length) primary.alternatives = alternatives.slice(0, 8);
+  attachExpiry(primary);
+  if (cacheOn) writeStreamCache(ckey, primary, primary.expiresInSeconds);
   return primary;
 }

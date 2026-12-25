@@ -1,10 +1,10 @@
 {
   "id": "jkanime",
   "name": "JKAnime",
-  "version": "1.5.7",
+  "version": "1.5.9",
   "apiVersion": 20,
   "entry": "plugin.js",
-  "description": "Series y películas anime sub español. Resolve más rápido vía kino-resolver + extractores locales (primer stream y listo).",
+  "description": "Series y películas anime sub español. Desu/Nozomi HLS nativo (sin caché de tokens); kino-resolver solo StreamWish/VOE/Mp4Upload.",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
   "homepage": "https://github.com/yumehotaru41-rgb/kino-plugin-jkanime",
@@ -151,6 +151,10 @@
           "label": "Nozomi"
         },
         {
+          "value": "tengu",
+          "label": "Tengu"
+        },
+        {
           "value": "streamwish",
           "label": "StreamWish"
         },
@@ -181,6 +185,46 @@
         {
           "value": "mediafire",
           "label": "Mediafire"
+        }
+      ]
+    },
+    {
+      "key": "streamCache",
+      "label": "Caché de streams (no aplica a Desu/Nozomi)",
+      "type": "select",
+      "default": "off",
+      "options": [
+        {
+          "value": "on",
+          "label": "Activada (reabrir más rápido)"
+        },
+        {
+          "value": "off",
+          "label": "Desactivada"
+        }
+      ]
+    },
+    {
+      "key": "streamCacheTtl",
+      "label": "Duración de la caché",
+      "type": "select",
+      "default": "480",
+      "options": [
+        {
+          "value": "180",
+          "label": "3 minutos"
+        },
+        {
+          "value": "480",
+          "label": "8 minutos"
+        },
+        {
+          "value": "900",
+          "label": "15 minutos"
+        },
+        {
+          "value": "1800",
+          "label": "30 minutos"
         }
       ]
     }

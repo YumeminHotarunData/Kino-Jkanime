@@ -1,7 +1,7 @@
 {
   "id": "jkanime",
   "name": "JKAnime",
-  "version": "1.5.9",
+  "version": "1.5.10",
   "apiVersion": 20,
   "entry": "plugin.js",
   "description": "Series y películas anime sub español. Desu/Nozomi HLS nativo (sin caché de tokens); kino-resolver solo StreamWish/VOE/Mp4Upload.",
@@ -190,19 +190,20 @@
     },
     {
       "key": "streamCache",
-      "label": "Caché de streams (no aplica a Desu/Nozomi)",
+      "label": "Caché de streams",
       "type": "select",
       "default": "off",
       "options": [
         {
           "value": "on",
-          "label": "Activada (reabrir más rápido)"
+          "label": "Activada"
         },
         {
           "value": "off",
           "label": "Desactivada"
         }
-      ]
+      ],
+      "hint": "No se aplica a Desu/Nozomi (tokens firmados)."
     },
     {
       "key": "streamCacheTtl",
@@ -226,7 +227,8 @@
           "value": "1800",
           "label": "30 minutos"
         }
-      ]
+      ],
+      "hint": "Solo si la caché está activada."
     }
   ]
 }

@@ -1,7 +1,8 @@
 /// <reference path="./kino.d.ts" />
 /**
- * JKAnime plugin for Kino — 1.5.9
+ * JKAnime plugin for Kino — 1.5.10
  * jkanime.bz — Home: episodios recientes, emision, recientes, latino 16:9
+ * v1.5.10: settings válidos (label ≤40 chars)
  * v1.5.9: Desu/Nozomi/Tengu HLS nativo (headers + sin caché de tokens firmados);
  *   kino-resolver solo StreamWish / VOE / Mp4Upload; prioridad Desu/Nozomi primero.
  * v1.5.8: caché de streams en kino.storage + expiresInSeconds

@@ -1,7 +1,9 @@
 /// <reference path="./kino.d.ts" />
 /**
- * JKAnime plugin for Kino — 1.5.6
+ * JKAnime plugin for Kino — 1.5.7
  * jkanime.bz — Home: episodios recientes, emision, recientes, latino 16:9
+ * v1.5.7: kino-resolver (apiVersion 20); resolve más rápido (primer stream y listo,
+ *   máx 3 hosts en carrera, timeouts cortos); extractores locales como fallback.
  */
 
 const BASE = "https://jkanime.bz";
@@ -675,6 +677,51 @@ function extractDoodstream(body, pageUrl) {
   return null;
 }
 
+
+/**
+ * Shared kino-resolver for external hosters (VOE altcha, Filemoon PoW, Streamwish, Vidhide…).
+ * Returns a stream object or null. Does not throw.
+ */
+async function resolveViaResolver(embedUrl, referer, labelHint) {
+  try {
+    if (kino.plugins && typeof kino.plugins.call === "function") {
+      var res = await kino.plugins.call("resolver", "resolve", {
+        url: embedUrl,
+        referer: referer || BASE + "/",
+      });
+      if (res && res.streams && res.streams.length) {
+        var s = res.streams[0];
+        var headers = { "User-Agent": UA };
+        if (s.referer) headers.Referer = s.referer;
+        if (Array.isArray(s.headers)) {
+          for (var i = 0; i < s.headers.length; i++) {
+            var h = s.headers[i];
+            if (h && h.name) headers[h.name] = String(h.value);
+          }
+        }
+        if (!headers.Referer) headers.Referer = embedUrl;
+        var stream = {
+          url: s.url,
+          mime:
+            s.kind === "hls" || /\.m3u8(\?|$)/i.test(s.url)
+              ? "application/x-mpegURL"
+              : "video/mp4",
+          headers: headers,
+          label:
+            (labelHint || s.server || "Embed") +
+            (s.quality ? " · " + s.quality : ""),
+        };
+        if (res.subtitles && res.subtitles.length) stream.subtitles = res.subtitles;
+        return stream;
+      }
+      if (res && res.error === "dead") return null;
+    }
+  } catch (e) {
+    // resolver missing / door not ready → local path
+  }
+  return null;
+}
+
 async function resolveServer(server, pageReferer) {
   var url = server.url;
   var name = String(server.name || "").toLowerCase();
@@ -691,12 +738,32 @@ async function resolveServer(server, pageReferer) {
 
   var isJk = /jkanime\.|jkplayer\//i.test(url);
   var isDood = /dood|dsvplay|d-s\.io/i.test(name + url);
+
+  // External hosters: kino-resolver first (VOE, Streamwish, Filemoon, Vidhide…)
+  // Skip jkplayer/Desu/Nozomi — those are site-native and local extractors are enough.
+  var needsResolver = !isJk && /voe|streamwish|sfastwish|hgcloud|filemoon|bysekoze|vidhide|wish/i.test(name + " " + url);
+  if (needsResolver || (!isJk && /voe|wish|filemoon|vidhide/i.test(name))) {
+    var viaRes = await resolveViaResolver(url, pageReferer || BASE + "/", server.label);
+    if (viaRes && viaRes.url) {
+      if (!viaRes.label) viaRes.label = server.label;
+      return viaRes;
+    }
+  }
+
+  // Local extractors (fast path for mp4upload / mixdrop / streamtape / dood / jkplayer)
   var body = await get(url, pageReferer, {
     retries: isJk ? 1 : 0,
-    timeoutMs: isJk ? 7000 : 8000,
+    timeoutMs: isJk ? 5500 : 5500,
     soft: true,
   });
-  if (!body) return null;
+  if (!body) {
+    // last chance: resolver for any remaining external embed
+    if (!isJk) {
+      var via2 = await resolveViaResolver(url, pageReferer || BASE + "/", server.label);
+      if (via2 && via2.url) return via2;
+    }
+    return null;
+  }
 
   var media = null;
   if (/mp4upload/.test(name) || /mp4upload\.com/i.test(url)) {
@@ -711,7 +778,7 @@ async function resolveServer(server, pageReferer) {
     var dood = extractDoodstream(body, url);
     if (dood && typeof dood === "object" && dood.pass) {
       // Doodstream: GET pass_md5 → texto token, luego + random
-      var tokenBody = await get(dood.pass, url, { retries: 0, timeoutMs: 6000, soft: true });
+      var tokenBody = await get(dood.pass, url, { retries: 0, timeoutMs: 4500, soft: true });
       if (tokenBody && tokenBody.indexOf("http") === 0) {
         media = tokenBody.trim().split("\n")[0].trim();
       } else if (tokenBody && tokenBody.length > 10 && tokenBody.indexOf("<") < 0) {
@@ -728,7 +795,13 @@ async function resolveServer(server, pageReferer) {
     if (!media && /get_video|robotlink|streamtape/i.test(body)) media = extractStreamtape(body);
   }
 
-  if (!media || typeof media !== "string") return null;
+  if (!media || typeof media !== "string") {
+    if (!isJk) {
+      var via3 = await resolveViaResolver(url, pageReferer || BASE + "/", server.label);
+      if (via3 && via3.url) return via3;
+    }
+    return null;
+  }
 
   var refererHdr = isJk ? BASE + "/" : url;
   if (/mp4upload/i.test(media)) refererHdr = "https://www.mp4upload.com/";
@@ -1235,7 +1308,7 @@ export async function resolve(ref) {
   slugEp = slugEp.replace(/^\/+|\/+$/g, "");
   var path = "/" + slugEp + "/";
   var pageUrl = BASE + path;
-  var html = await get(path, null, { retries: 0, timeoutMs: 8000 });
+  var html = await get(path, null, { retries: 0, timeoutMs: 7000 });
   var servers = parseServers(html);
 
   // Preferencia del usuario
@@ -1288,58 +1361,95 @@ export async function resolve(ref) {
     // fallback: probar otros extractables
   }
 
-  // Resolver en paralelo los hosts con extractor fiable (máx 5)
-  var extractable = /mp4upload|vidhide|mixdrop|mxdrop|streamtape|desu|nozomi|fenix|dood/;
+  // Carrera rápida: máx 3 hosts extractables; el primero que responda gana.
+  // No esperamos a que fallen todos (Promise.all era lento con servidores colgados).
+  var extractable = /mp4upload|vidhide|mixdrop|mxdrop|streamtape|desu|nozomi|fenix|dood|streamwish|sfastwish|voe|filemoon/;
   var batch = [];
   var batchIdx = [];
-  for (var bi = 0; bi < servers.length && batch.length < 5; bi++) {
+  for (var bi = 0; bi < servers.length && batch.length < 3; bi++) {
     if (extractable.test(servers[bi].name) || /jkplayer\//i.test(servers[bi].url)) {
       batch.push(servers[bi]);
       batchIdx.push(bi);
     }
   }
-  // si prefer reordenó, asegurar que el primero entre
   if (batch.length === 0) {
     batch = servers.slice(0, Math.min(3, servers.length));
-    batchIdx = batch.map(function (_, i) { return i; });
+    batchIdx = batch.map(function (_, i) {
+      return i;
+    });
   }
 
-  var results = await Promise.all(
-    batch.map(function (s) {
-      return resolveServer(s, pageUrl).then(
-        function (stream) { return stream; },
-        function () { return null; }
-      );
-    })
-  );
+  function isGoodStream(st) {
+    return (
+      st &&
+      st.url &&
+      (/\.(m3u8|mp4)(\?|$)/i.test(st.url) ||
+        /\/get_video\?/i.test(st.url) ||
+        /token=/i.test(st.url) ||
+        /\/hls/i.test(st.url))
+    );
+  }
 
   var primary = null;
   var primaryIdx = -1;
+  var settled = 0;
+  var total = batch.length;
+
+  await new Promise(function (finish) {
+    if (total === 0) {
+      finish();
+      return;
+    }
+    batch.forEach(function (s, ri) {
+      resolveServer(s, pageUrl)
+        .then(function (stream) {
+          if (!primary && isGoodStream(stream)) {
+            primary = stream;
+            primaryIdx = batchIdx[ri];
+            finish();
+          }
+        })
+        .catch(function () {})
+        .then(function () {
+          settled++;
+          if (settled >= total) finish();
+        });
+    });
+  });
+
+  // Si la carrera no dio nada, intentar 1–2 más secuencialmente (resto de la lista)
+  if (!primary) {
+    for (var si = 0; si < servers.length && !primary; si++) {
+      var already = false;
+      for (var bi2 = 0; bi2 < batchIdx.length; bi2++) {
+        if (batchIdx[bi2] === si) {
+          already = true;
+          break;
+        }
+      }
+      if (already) continue;
+      try {
+        var st2 = await resolveServer(servers[si], pageUrl);
+        if (isGoodStream(st2)) {
+          primary = st2;
+          primaryIdx = si;
+        }
+      } catch (e) {}
+      // no probar más de 2 extras
+      if (si - batch.length >= 1) break;
+    }
+  }
+
   var seenAlt = {};
   var alternatives = [];
   function pushAlt(idx, label) {
     if (idx === primaryIdx || seenAlt[idx]) return;
     seenAlt[idx] = true;
     if (alternatives.length < 8) {
-      alternatives.push({ label: String(label || "Servidor").slice(0, 48), ref: altRefOf(idx) });
-    }
-  }
-  for (var ri = 0; ri < results.length; ri++) {
-    var st = results[ri];
-    var sIdx = batchIdx[ri];
-    if (
-      st &&
-      st.url &&
-      (/\.(m3u8|mp4)(\?|$)/i.test(st.url) || /\/get_video\?/i.test(st.url) || /token=/i.test(st.url))
-    ) {
-      if (!primary) {
-        primary = st;
-        primaryIdx = sIdx;
-      } else {
-        pushAlt(sIdx, batch[ri].label);
-      }
-    } else {
-      pushAlt(sIdx, batch[ri].label);
+      alternatives.push({
+        label: String(label || "Servidor").slice(0, 48),
+        ref: altRefOf(idx),
+      });
     }
   }
   for (var j = 0; j < servers.length; j++) {

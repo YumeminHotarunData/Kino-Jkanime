@@ -1,10 +1,10 @@
 {
   "id": "jkanime",
   "name": "JKAnime",
-  "version": "1.5.6",
-  "apiVersion": 6,
+  "version": "1.5.7",
+  "apiVersion": 20,
   "entry": "plugin.js",
-  "description": "Series y peliculas anime sub español",
+  "description": "Series y películas anime sub español. Resolve más rápido vía kino-resolver + extractores locales (primer stream y listo).",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
   "homepage": "https://github.com/yumehotaru41-rgb/kino-plugin-jkanime",
@@ -97,6 +97,7 @@
     "*.mountaintrailcreative.store"
   ],
   "streamHosts": "any",
+  "fetchHosts": "any",
   "capabilities": [
     "search",
     "home",
@@ -117,6 +118,18 @@
     "background": "#0D0D0D",
     "surface": "#1A1A1A",
     "highlight": "#FF6B6B"
+  },
+  "recommends": [
+    "xuper-plugin/kino-plugin-kino-resolver"
+  ],
+  "consumes": {
+    "resolver": {
+      "repo": "xuper-plugin/kino-plugin-kino-resolver",
+      "door": "resolver",
+      "calls": [
+        "resolve"
+      ]
+    }
   },
   "settings": [
     {
